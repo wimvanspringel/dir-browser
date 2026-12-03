@@ -19,6 +19,7 @@ import tempfile
 import threading
 import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from flask_cors import CORS
@@ -26,6 +27,10 @@ from flask_cors import CORS
 # Fixed media root (bind-mount host path in docker-compose to this path inside the container)
 MEDIA_ROOT = "/mnt/data"
 directory_toserve = MEDIA_ROOT
+
+# Stat calls on network mounts (CIFS/NFS) cost one round trip each; pool size
+# bounds how many run concurrently when building directory listings.
+FILE_INFO_WORKERS = 32
 
 # Logging: stdout only (Docker / Portainer capture this via `docker logs`)
 logging.basicConfig(
@@ -109,6 +114,47 @@ def _remove_request_tracking(request_id):
         active_requests.discard(request_id)
         request_times.pop(request_id, None)
 
+def _is_media_download(path):
+    """True for endpoints that stream media file bodies."""
+    return (
+        path.startswith('/api/image/')
+        or path == '/api/video'
+        or path == '/api/download-favorites'
+    )
+
+def _log_download_speed(response):
+    """Measure the real media transfer time and log the throughput in Mbps.
+
+    send_file() streams the body after after_request has run, so the request
+    duration measured there only covers view execution. Wrapping the response
+    iterator lets us log the actual stream time once the last chunk has left
+    the server; the Mbps value starts the log line.
+    """
+    iterator = response.response
+    method, path, status = request.method, request.path, response.status_code
+
+    def measuring_iterator():
+        start_time = time.time()
+        total_bytes = 0
+        try:
+            for chunk in iterator:
+                total_bytes += len(chunk)
+                yield chunk
+        finally:
+            duration = time.time() - start_time
+            mbps = (total_bytes * 8 / duration / 1_000_000) if duration > 0 else 0.0
+            logger.info(
+                f"{mbps:.1f} Mbps - Download completed: {method} {path} - "
+                f"{status}, {total_bytes} bytes in {duration:.3f}s"
+            )
+            # The wrapped FileWrapper closes the file handle on close();
+            # forward it so file descriptors are not leaked.
+            close = getattr(iterator, 'close', None)
+            if close is not None:
+                close()
+
+    response.response = measuring_iterator()
+
 
 @app.after_request
 def after_request(response):
@@ -124,6 +170,12 @@ def after_request(response):
         # Log slow requests
         if duration > 5.0:
             logger.warning(f"Slow request detected: {request.method} {request.path} took {duration:.3f}s")
+
+    # Media responses: log actual transfer time and Mbps when streaming ends
+    if (response.status_code in (200, 206)
+            and request.method == 'GET'
+            and _is_media_download(request.path)):
+        _log_download_speed(response)
 
     return response
 
@@ -220,11 +272,15 @@ def get_directory_contents():
         except PermissionError:
             return jsonify({"error": "Permission denied"}), 403
 
-        # Get detailed info for each item
+        # Get detailed info for each item. Stat calls release the GIL, so a
+        # thread pool turns thousands of sequential network round trips
+        # (CIFS/NFS mounts) into a bounded number of parallel batches.
+        item_paths = [os.path.join(path, item) for item in items]
+        with ThreadPoolExecutor(max_workers=FILE_INFO_WORKERS) as executor:
+            file_infos = list(executor.map(get_file_info, item_paths))
+
         contents = []
-        for item in items:
-            item_path = os.path.join(path, item)
-            file_info = get_file_info(item_path)
+        for file_info in file_infos:
             if file_info:
                 # Convert absolute path to relative path for client
                 if file_info['path'].startswith(directory_toserve):

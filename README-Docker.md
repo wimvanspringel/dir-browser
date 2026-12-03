@@ -25,7 +25,6 @@ docker-compose --profile production up --build
 ## 📁 **File Structure**
 
 ```
-webscraping/
 ├── Dockerfile              # Container definition
 ├── docker-compose.yml      # Multi-service orchestration
 ├── requirements.txt        # Python dependencies
@@ -42,16 +41,21 @@ webscraping/
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OUTGOING_PORT` | `5000` | Host port mapped to the app (compose: `${OUTGOING_PORT:-5000}:5000`; container still listens on 5000) |
+| `OUTGOING_PORT` | `5000` | Host port mapped to the app, **localhost-only bind** (`127.0.0.1:${OUTGOING_PORT:-5000}:5000` in compose). The app is a backend; the production nginx proxy (or an external reverse proxy) is the entry point. Use a direct connection only for debugging (it bypasses the cache). |
+| `NGINX_HTTP_PORT` | `80` | Host port for the production-profile nginx proxy. Plain HTTP only — terminate TLS upstream (e.g. npmplus on 80/443) and forward to this port. |
 | `MEDIA_DIR` | `/share/data` | Host directory bind-mounted into the container as **`/mnt/data`** (fixed path in `directory_server.py`) |
 | `DIR_BROWSER_LOG_LEVEL` | `CRITICAL` | Python logging level. `CRITICAL` hides almost all log lines (only fatal startup/errors use `critical`). Use `INFO` or `DEBUG` when troubleshooting. |
 | `DIR_BROWSER_FLASK_DEBUG` | `False` | Flask debug mode (true/false). The app runs with **reloader disabled** so Docker does not exit with code 0 when debug is on. |
+| `GUNICORN_WORKERS` | `2` | Gunicorn worker processes (Docker image). The app runs gunicorn with gthread workers so long media streams don't block other requests. |
+| `GUNICORN_THREADS` | `8` | Threads per gunicorn worker (Docker image). |
+| `NGINX_CACHE_MAX_SIZE` | `10g` | Disk budget for the nginx media cache (production profile only). Accepts nginx size units: `100m`, `2g`, `10g`, ... |
 
 ### **Volume Mounts**
 
 | Host Path | Container Path | Purpose |
 |-----------|---------------|---------|
 | `${MEDIA_DIR:-/share/data}` | `/mnt/data` | Directory to browse (read-write in compose) |
+| named volume `nginx_media_cache` (production profile) | `/var/cache/nginx` | nginx media cache: images and 1 MB video slices, bounded by `NGINX_CACHE_MAX_SIZE`. Survives restarts; project-scoped per instance. |
 
 ## 🚀 **Usage Commands**
 
@@ -96,6 +100,36 @@ docker-compose exec directory-server python -c "print('Hello from container')"
 # Access container shell
 docker-compose exec directory-server bash
 ```
+
+### **Multiple Instances**
+Run several independent instances, each with its own media directory, port, and settings.
+
+Create one env file per instance (copy `env.example`, edit the values — `OUTGOING_PORT` must be unique per instance):
+
+```bash
+cp env.example movies.env
+cp env.example music.env   # edit both files
+```
+
+Then use `run-instance.sh`, which takes the env file as its argument and derives the compose project name from the filename (`movies.env` -> `dirbrowser-movies`):
+
+```bash
+# Start (or recreate) an instance
+./run-instance.sh movies.env
+
+# Follow its logs
+./run-instance.sh movies.env logs -f
+
+# Check status
+./run-instance.sh movies.env ps
+
+# Stop and remove the instance (env file and media directory are untouched)
+./run-instance.sh movies.env down
+```
+
+Equivalent raw compose command: `docker compose --env-file movies.env -p dirbrowser-movies up -d`.
+
+Note: `MEDIA_DIR` is mandatory (`${MEDIA_DIR:?...}` in docker-compose.yml), so the env file must exist and define it — including when running `down`. Keep the env file around until you have torn the instance down.
 
 ## 🔍 **Health Monitoring**
 

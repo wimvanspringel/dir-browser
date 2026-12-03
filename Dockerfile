@@ -34,5 +34,7 @@ EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/api/health', timeout=8)"]
 
-# Run the application
-CMD ["python", "directory_server.py"] 
+# Run the application with gunicorn (gthread workers: long-lived media
+# streams must not block other requests). Worker/thread counts are
+# overridable via GUNICORN_WORKERS / GUNICORN_THREADS.
+CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:5000 --workers ${GUNICORN_WORKERS:-2} --threads ${GUNICORN_THREADS:-8} --timeout 120 directory_server:app"] 
