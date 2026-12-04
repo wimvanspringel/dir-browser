@@ -1406,8 +1406,13 @@
                     return;
                 }
 
-                // Store directory contents for sorting
-                this.directoryContents = data.contents;
+                // Store directory contents for sorting. The full relative path
+                // is not sent by the server; derive it from the current
+                // directory + name so all item.path usages keep working.
+                this.directoryContents = data.contents.map(item => ({
+                    ...item,
+                    path: data.path ? `${data.path}/${item.name}` : item.name
+                }));
                 
                 // Apply current sort
                 const sortedContents = this.applySorting(this.directoryContents);

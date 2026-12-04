@@ -21,7 +21,7 @@ import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Flask, jsonify, request, send_file, send_from_directory
+from flask import Flask, g, jsonify, request, send_file, send_from_directory
 from flask_cors import CORS
 
 # Fixed media root (bind-mount host path in docker-compose to this path inside the container)
@@ -91,6 +91,7 @@ werkzeug_logger = logging.getLogger('werkzeug')
 werkzeug_logger.setLevel(getattr(logging, log_level.upper(), logging.CRITICAL))
 
 # Performance monitoring
+SERVER_START_TIME = time.time()  # set at import, so it works under gunicorn too
 request_times = {}
 active_requests = set()
 request_lock = threading.Lock()
@@ -98,13 +99,13 @@ request_lock = threading.Lock()
 @app.before_request
 def before_request():
     """Log request start time and track active requests"""
-    request.start_time = time.time()
+    g.start_time = time.time()
     request_id = f"{request.remote_addr}-{time.time()}"
-    request.request_id = request_id
+    g.request_id = request_id
 
     with request_lock:
         active_requests.add(request_id)
-        request_times[request_id] = request.start_time
+        request_times[request_id] = g.start_time
 
     logger.info(f"Request started: {request.method} {request.path} from {request.remote_addr}")
 
@@ -159,9 +160,9 @@ def _log_download_speed(response):
 @app.after_request
 def after_request(response):
     """Log request completion time and performance metrics"""
-    if hasattr(request, 'start_time'):
-        duration = time.time() - request.start_time
-        request_id = getattr(request, 'request_id', 'unknown')
+    if hasattr(g, 'start_time'):
+        duration = time.time() - g.start_time
+        request_id = g.get('request_id', 'unknown')
 
         _remove_request_tracking(request_id)
 
@@ -184,7 +185,7 @@ def teardown_request(exc):
     """Safety net: always remove tracking, even if after_request was skipped
     (e.g. an unhandled exception before it could run). Without this, entries
     would leak in active_requests/request_times forever."""
-    request_id = getattr(request, 'request_id', None)
+    request_id = g.get('request_id')
     if request_id:
         _remove_request_tracking(request_id)
 
@@ -205,9 +206,6 @@ def get_file_info(file_path):
             file_type = "file"
             size = stat_info.st_size
 
-        # Get permissions
-        permissions = oct(stat_info.st_mode)[-3:]
-
         # Get modification time
         mtime = datetime.fromtimestamp(stat_info.st_mtime).isoformat()
 
@@ -216,9 +214,7 @@ def get_file_info(file_path):
             "path": file_path,
             "type": file_type,
             "size": size,
-            "permissions": permissions,
-            "modified": mtime,
-            "readable": os.access(file_path, os.R_OK)
+            "modified": mtime
         }
     except (OSError, PermissionError) as e:
         logger.warning(f"Error accessing {file_path}: {e}")
@@ -282,11 +278,10 @@ def get_directory_contents():
         contents = []
         for file_info in file_infos:
             if file_info:
-                # Convert absolute path to relative path for client
-                if file_info['path'].startswith(directory_toserve):
-                    file_info['path'] = os.path.relpath(file_info['path'], directory_toserve)
-                    if not file_info['path'] or file_info['path'] == '.':
-                        file_info['path'] = ''
+                # Drop the absolute path: the client derives each entry's
+                # relative path from the directory path + name, so the same
+                # long prefix is not repeated for every entry in the response.
+                file_info.pop('path', None)
                 contents.append(file_info)
 
         # Sort contents: directories first, then files, both alphabetically
@@ -456,7 +451,7 @@ def health_check():
             "status": "healthy",
             "active_requests": active_count,
             "oldest_request_age": f"{oldest_age:.2f}s" if oldest_age else None,
-            "server_uptime": f"{time.time() - app.start_time:.2f}s" if hasattr(app, 'start_time') else "unknown"
+            "server_uptime": f"{time.time() - SERVER_START_TIME:.2f}s"
         })
     except Exception as e:
         logger.error(f"Health check error: {e}")
@@ -744,9 +739,6 @@ def internal_error(error):
     return jsonify({"error": "Internal server error"}), 500
 
 if __name__ == "__main__":
-    # Set server start time for monitoring
-    app.start_time = time.time()
-
     logger.info(f"Starting directory server with root path: {directory_toserve}")
     logger.info("Debug endpoints available:")
     logger.info("  - GET /api/health - Server health check")
